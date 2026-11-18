@@ -44,6 +44,31 @@ CREATE TABLE IF NOT EXISTS artifacts (
     updated_at       REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_status ON artifacts(status);
+
+-- Every row is one *confirmed* release: the immutable copy in RELEASE_DIR
+-- already exists with this exact digest and the row was committed together
+-- with the stable pointer movement. A row here is the only thing that makes
+-- a release-directory file reachable; half-finished copies are never inserted.
+CREATE TABLE IF NOT EXISTS releases (
+    id              TEXT PRIMARY KEY,
+    artifact_id     TEXT NOT NULL,
+    version         TEXT NOT NULL UNIQUE,
+    original_name   TEXT NOT NULL,
+    release_path    TEXT NOT NULL,
+    sha256          TEXT NOT NULL,
+    created_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_releases_artifact ON releases(artifact_id);
+
+-- Exactly one row: the current /releases/stable target. Moving it happens in
+-- the same BEGIN IMMEDIATE transaction as the release registration, so the
+-- stable URL, the page info and the version switch atomically together.
+CREATE TABLE IF NOT EXISTS stable_pointer (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    release_id  TEXT NOT NULL,
+    updated_at  REAL NOT NULL,
+    FOREIGN KEY (release_id) REFERENCES releases(id)
+);
 """
 
 _local = threading.local()
@@ -402,3 +427,130 @@ def detach_after_ack(artifact_id: str, stream_id: str) -> None:
         """,
         (time.time(), artifact_id, ST_PENDING, stream_id),
     )
+
+
+# --------------------------------------------------------------------------- #
+# Release promotion
+# --------------------------------------------------------------------------- #
+class PromotionConflict(Exception):
+    """The promotion cannot commit because a concurrent one won, the version
+    already exists, or the artifact is no longer a confirmed ``passed`` row
+    with the same digest. The stable pointer is never touched."""
+
+
+def register_release(release_id: str, artifact_id: str, version: str,
+                     original_name: str, release_path: str,
+                     sha256: str) -> sqlite3.Row:
+    """Atomically register a verified release copy and move the stable
+    pointer to it, inside one ``BEGIN IMMEDIATE`` transaction.
+
+    Preconditions re-checked *inside* the transaction (they cannot change
+    between the file copy and the commit without being caught here):
+      * the artifact row still exists, is still ``passed`` and its confirmed
+        digest still equals the digest of the file we copied;
+      * no other release already owns this version (the UNIQUE constraint is
+        the hard backstop for same-version concurrent promotions).
+
+    Either both the release row and the pointer switch commit together, or
+    neither does — the stable URL, page info and version always agree.
+    """
+    conn = get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        art = conn.execute(
+            "SELECT status, actual_sha256 FROM artifacts WHERE id = ?",
+            (artifact_id,),
+        ).fetchone()
+        if art is None:
+            raise PromotionConflict("制品不存在，晋级已拒绝")
+        if art["status"] != ST_PASSED or art["actual_sha256"] != sha256:
+            raise PromotionConflict(
+                "制品已不是确认通过状态或摘要发生变化，当前稳定版保持不变")
+        dup = conn.execute(
+            "SELECT id FROM releases WHERE version = ?", (version,)
+        ).fetchone()
+        if dup is not None:
+            raise PromotionConflict(
+                f"版本号 {version} 已存在；同版并发晋级只有一份生效")
+        now = time.time()
+        conn.execute(
+            """
+            INSERT INTO releases (id, artifact_id, version, original_name,
+                                  release_path, sha256, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (release_id, artifact_id, version, original_name,
+             release_path, sha256, now),
+        )
+        # Single-row table (CHECK id = 1): upsert is the atomic pointer move.
+        conn.execute(
+            """
+            INSERT INTO stable_pointer (id, release_id, updated_at)
+            VALUES (1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                release_id = excluded.release_id,
+                updated_at  = excluded.updated_at
+            """,
+            (release_id, now),
+        )
+        conn.execute("COMMIT")
+        row = conn.execute(
+            "SELECT * FROM releases WHERE id = ?", (release_id,)
+        ).fetchone()
+        return row
+    except Exception:
+        # Single rollback point: covers both the explicit conflict raises and
+        # any IntegrityError from the UNIQUE(version) backstop.
+        conn.execute("ROLLBACK")
+        raise
+
+
+def get_stable() -> Optional[sqlite3.Row]:
+    """The current stable release, or None when nothing has been promoted
+    yet. The download handler snapshots this row at request start so a
+    concurrent switch cannot change what an in-flight download returns."""
+    init_db()
+    conn = get_conn()
+    return conn.execute(
+        """
+        SELECT r.* FROM stable_pointer p
+        JOIN releases r ON r.id = p.release_id
+        WHERE p.id = 1
+        """
+    ).fetchone()
+
+
+def get_release(release_id: str) -> Optional[sqlite3.Row]:
+    init_db()
+    conn = get_conn()
+    return conn.execute(
+        "SELECT * FROM releases WHERE id = ?", (release_id,)
+    ).fetchone()
+
+
+def list_releases(limit: int = 100) -> list[sqlite3.Row]:
+    """Release history, newest first (page display)."""
+    init_db()
+    conn = get_conn()
+    return list(conn.execute(
+        "SELECT * FROM releases ORDER BY created_at DESC LIMIT ?", (limit,)
+    ))
+
+
+def registered_release_paths() -> set[str]:
+    """All release-directory files that are reachable through a committed
+    release. Anything else on disk is an unconfirmed half-copy and gets
+    reaped by the startup sweep."""
+    init_db()
+    conn = get_conn()
+    return {r["release_path"] for r in conn.execute(
+        "SELECT release_path FROM releases")}
+
+
+def path_is_registered(release_path: str) -> bool:
+    init_db()
+    conn = get_conn()
+    return conn.execute(
+        "SELECT 1 FROM releases WHERE release_path = ? LIMIT 1",
+        (release_path,),
+    ).fetchone() is not None

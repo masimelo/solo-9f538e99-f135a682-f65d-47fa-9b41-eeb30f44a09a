@@ -15,6 +15,10 @@ def _int(name: str, default: int) -> int:
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 DB_PATH = Path(os.environ.get("DB_PATH", DATA_DIR / "app.db"))
 STORAGE_DIR = Path(os.environ.get("STORAGE_DIR", DATA_DIR / "artifacts"))
+# Independent release directory: promoted copies live here, never inside the
+# upload storage tree, and are named by their confirmed SHA-256 (immutable,
+# content-addressed: a concurrent/late copy can never overwrite a winner).
+RELEASE_DIR = Path(os.environ.get("RELEASE_DIR", DATA_DIR / "releases"))
 
 REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
 REDIS_PORT = _int("REDIS_PORT", 6379)
@@ -40,7 +44,18 @@ PRE_FINALIZE_DELAY = _int("PRE_FINALIZE_DELAY_MS", 0)
 # Test hook: pretend the stored file is unreadable when set to "1".
 SIMULATE_READ_FAILURE = os.environ.get("SIMULATE_READ_FAILURE", "") == "1"
 
+# Test hook: widen the promotion race window by sleeping between copy chunks.
+PROMOTE_COPY_DELAY = _int("PROMOTE_COPY_DELAY_MS", 0)
+
+# Test hook: crash the web process at a chosen promotion stage so the restart
+# sweep can be exercised against a real on-disk half-finished promotion.
+#   "copy"   -> os._exit while the temporary copy is still being written
+#   "commit" -> os._exit after the file is published but before the DB
+#               transaction that registers the release / moves the pointer
+PROMOTE_CRASH_STAGE = os.environ.get("PROMOTE_CRASH_STAGE", "")
+
 
 def ensure_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    RELEASE_DIR.mkdir(parents=True, exist_ok=True)

@@ -2,5 +2,7 @@
 .git
 data
 tests/runtime
+tests/runtime-orphan
+tests/runtime-promote
 **/__pycache__
 *.pyc

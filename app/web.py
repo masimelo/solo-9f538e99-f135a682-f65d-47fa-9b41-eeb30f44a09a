@@ -16,7 +16,7 @@ from flask import (Flask, Response, abort, flash, redirect, render_template,
                    request, send_file, url_for)
 from werkzeug.utils import secure_filename
 
-from . import checksums, config, db
+from . import checksums, config, db, promotion
 from .reconciler import Reconciler
 
 log = logging.getLogger("web")
@@ -25,6 +25,12 @@ log = logging.getLogger("web")
 def create_app() -> Flask:
     config.ensure_dirs()
     db.init_db()
+    # Restart recovery: before any traffic is served, delete half-finished
+    # release copies (crash mid-copy or between copy and registration). Only
+    # the last committed stable version remains reachable.
+    swept = promotion.sweep_unconfirmed()
+    if swept["temp_fragments"] or swept["unregistered_files"]:
+        log.warning("promotion recovery sweep removed %s", swept)
 
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = config.MAX_CONTENT_LENGTH
@@ -56,6 +62,8 @@ def create_app() -> Flask:
             "index.html",
             groups=groups,
             limit_mib=config.MAX_CONTENT_LENGTH / (1024 * 1024),
+            stable=db.get_stable(),
+            releases=db.list_releases(),
         )
 
     @app.post("/upload")
@@ -109,6 +117,53 @@ def create_app() -> Flask:
         )
         resp.headers["X-Artifact-Id"] = artifact_id
         resp.headers["X-SHA256"] = row["actual_sha256"] or ""
+        return resp
+
+    # ------------------------------------------------------------------ #
+    # Release promotion
+    # ------------------------------------------------------------------ #
+    @app.post("/artifacts/<artifact_id>/promote")
+    def promote(artifact_id):
+        # The release engineer picks a passed artifact on the page and types
+        # the version shown there; the server re-validates every fact against
+        # the confirmed DB row rather than trusting the form.
+        version = (request.form.get("version") or "").strip()
+        try:
+            release = promotion.promote(artifact_id, version)
+        except promotion.PromotionError as exc:
+            log.warning("promotion rejected for %s: %s", artifact_id, exc)
+            flash(str(exc), "error")
+            return redirect(url_for("index"))
+        flash(f"已晋级版本 {release['version']}（{release['id'][:8]}…），"
+              "/releases/stable 已切换。", "ok")
+        return redirect(url_for("index"))
+
+    @app.get("/releases/stable")
+    def stable_download():
+        """The deployment side only knows this fixed URL.
+
+        The pointer is snapshotted at request start and the file itself is
+        immutable (content-addressed by digest), so a promotion that happens
+        while this response is streaming still returns the previously selected
+        bytes and digest in full.
+        """
+        stable = db.get_stable()
+        if stable is None:
+            abort(404, description="尚无已发布的稳定版本")
+        path = Path(stable["release_path"])
+        if not path.is_file():
+            # Confirmed pointer whose release copy vanished: an operational
+            # incident. Never fall back to a different artifact/version.
+            log.critical("stable release file missing: %s", path)
+            abort(404)
+        resp: Response = send_file(
+            path, as_attachment=True,
+            download_name=stable["original_name"],
+            conditional=True,
+        )
+        resp.headers["X-Release-Id"] = stable["id"]
+        resp.headers["X-Release-Version"] = stable["version"]
+        resp.headers["X-SHA256"] = stable["sha256"]
         return resp
 
     return app

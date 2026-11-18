@@ -29,18 +29,41 @@
     .passed { background: #dcfce7; }
     .failed { background: #fee2e2; }
     .muted { color: #6b7280; }
+    form.promote { display: flex; gap: .4rem; margin-top: .4rem; }
+    form.promote input { width: 9rem; padding: .3rem; font-family: monospace; }
+    form.promote button { padding: .3rem .6rem; font-size: .78rem; }
   </style>
 </head>
 <body>
   <h1>SHA-256 文件校验平台</h1>
   <p class="muted">上传不超过 {{ limit_mib }} MiB 的文件并提供预期 SHA-256；
-     仅校验通过（passed）的制品可以下载。</p>
+     仅校验通过（passed）的制品可以下载或晋级发布。</p>
 
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% for category, msg in messages %}
       <div class="flash {{ category }}">{{ msg }}</div>
     {% endfor %}
   {% endwith %}
+
+  <h2>当前稳定版（固定下载地址 /releases/stable）</h2>
+  {% if stable %}
+    <table>
+      <thead><tr>
+        <th>版号</th><th>来源制品 ID</th><th>文件名</th><th>SHA-256</th>
+        <th>发布时间</th><th>下载</th>
+      </tr></thead>
+      <tbody><tr>
+        <td><strong>{{ stable.version }}</strong></td>
+        <td><code>{{ stable.artifact_id }}</code></td>
+        <td>{{ stable.original_name }}</td>
+        <td><code>{{ stable.sha256 }}</code></td>
+        <td>{{ stable.created_at | round(2) }}</td>
+        <td><a href="{{ url_for('stable_download') }}">/releases/stable</a></td>
+      </tr></tbody>
+    </table>
+  {% else %}
+    <p class="muted">尚无晋级记录，固定地址当前返回 404。</p>
+  {% endif %}
 
   <form class="upload" action="{{ url_for('upload') }}" method="post"
         enctype="multipart/form-data">
@@ -84,6 +107,14 @@
           <td>
             {% if row.status == "passed" %}
               <a href="{{ url_for('download', artifact_id=row.id) }}">下载</a>
+              <form action="{{ url_for('promote', artifact_id=row.id) }}"
+                    method="post" class="promote">
+                <input type="text" name="version" required
+                       pattern="[A-Za-z0-9._+\-]{1,64}"
+                       placeholder="版号，如 1.4.2"
+                       title="1–64 个字母、数字或 . _ + - 字符">
+                <button type="submit">晋级到稳定版</button>
+              </form>
             {% else %}
               <span class="muted">—</span>
             {% endif %}
@@ -95,5 +126,28 @@
       </tbody>
     </table>
   {% endfor %}
+
+  <h2>发布历史（releases）— {{ releases|length }}</h2>
+  <table>
+    <thead><tr>
+      <th>版号</th><th>发布记录 ID</th><th>来源制品</th><th>文件名</th>
+      <th>确认 SHA-256</th><th>发布时间</th><th>当前稳定版</th>
+    </tr></thead>
+    <tbody>
+    {% for rel in releases %}
+      <tr>
+        <td><strong>{{ rel.version }}</strong></td>
+        <td><code>{{ rel.id }}</code></td>
+        <td><code>{{ rel.artifact_id }}</code></td>
+        <td>{{ rel.original_name }}</td>
+        <td><code>{{ rel.sha256 }}</code></td>
+        <td>{{ rel.created_at | round(2) }}</td>
+        <td>{% if stable and rel.id == stable.id %}✔ 是{% else %}<span class="muted">否</span>{% endif %}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="7" class="muted">暂无发布记录</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
 </body>
 </html>

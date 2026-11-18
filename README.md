@@ -1,6 +1,6 @@
 # SHA-256 文件校验平台
 
-基于 **Flask + SQLite + Redis Streams** 的制品校验网页与双 worker 服务。
+基于 **Flask + SQLite + Redis Streams** 的制品校验、双 worker 与晋级发布服务。
 
 ## 功能
 
@@ -10,6 +10,9 @@
 - **只有 `passed` 的制品可以下载**；其它状态访问下载接口返回 403。
 - 两个 worker 副本以同一消费组（`verifiers`）的不同 consumer 身份运行，
   共享分片、互为冗余。
+- **晋级发布**：在页面对 `passed` 制品填写版号晋级；系统把原件复制到独立的
+  `releases/` 发布目录并核对已确认 SHA-256，然后原子切换固定下载地址
+  **`GET /releases/stable`**、页面制品信息与版号。
 
 ## 可靠性设计（与需求逐条对应）
 
@@ -35,21 +38,56 @@
    `processing` 且 PEL 中已无对应消息的行，重置为 pending 重新派发。
 6. **下载资格只看数据库确认状态**，不依赖内存或队列状态。
 
+## 晋级发布（promotion）的可靠性设计
+
+发布工程师只在网页选择 **`passed`** 制品并填写版号（页面所见），服务端不相信
+表单里的任何事实，全部对照数据库中已确认的行重新校验。流程（`app/promotion.py`）：
+
+1. **前置校验**：制品仍存在、状态仍为 `passed`、带有已确认 SHA-256、原件在盘。
+   任何一项不满足立即中止，**当前稳定版不变**。
+2. **独立目录复制**：以 `.tmp-<uuid>-<digest>` 临时名流式复制原件到独立的
+   `releases/` 目录（与上传存储 `artifacts/` 完全分离），复制后 `fsync`。
+   原件缺失、复制中变化、磁盘写满等 `OSError` 都让晋级中止并清理临时文件。
+3. **副本核对**：对副本重算 SHA-256 并与已确认摘要比对，同时再次哈希原件——
+   复制期间原件被改动会被发现，半份/损坏副本永不发布。
+4. **原子发布**：临时文件 `rename` 为以摘要命名的最终文件（同目录原子操作）。
+   文件名即内容哈希，**相同版号的并发/迟到副本物理上无法覆盖胜出者的字节**。
+5. **原子登记与切换**：在单个 `BEGIN IMMEDIATE` 事务内插入 `releases` 行并
+   upsert 单行 `stable_pointer`。固定地址、页面制品信息、版号三者一起提交，
+   要么全切换、要么都不变。
+
+对应的并发与故障保证：
+
+- **同版并发只有一份生效。** `releases.version` 唯一约束 + 立即事务序列化；
+  落败者收到冲突提示，指针保持指向胜出者。不同摘要的副本文件名不同，互不覆盖。
+- **迟到副本不能覆盖。** 已发布文件内容寻址且不可变；重复使用已存在版号一律
+  拒绝（`UNIQUE(version)` 是硬兜底），新晋级必须使用新版号。
+- **在途下载不受切换影响。** `/releases/stable` 在请求开始即快照 stable 行，
+  指向的文件不可变；切换后新请求取新版，已开始的旧请求继续完整返回旧版字节与
+  摘要（响应头带 `X-Release-Version` / `X-SHA256`）。
+- **复制与登记之间崩溃，重启只认最后确认版。** web 启动时
+  `sweep_unconfirmed()` 删除所有 `.tmp-*` 碎片和没有已提交 `releases` 行的
+  发布文件；没有登记的半份新副本永远不可达，stable 指针只随提交移动。
+- **原上传、队列校验、按制品 ID 下载均不受影响。** 发布目录是原件的独立副本，
+  原文件与 `artifacts/<id>/download` 路径保持原样。
+
 ## 目录结构
 
 ```
 app/
   config.py       环境变量配置
-  db.py           SQLite 模式与全部条件状态迁移（幂等核心）
+  db.py           SQLite 模式与全部条件状态迁移（幂等核心 + releases/stable 事务）
   queue.py        Redis Streams：组、XADD、XREADGROUP、XAUTOCLAIM、XACK
   checksums.py    SHA-256 流式计算与格式校验
   reconciler.py   web 内线程：补发入队失败的任务 + 回收孤儿 processing 行
   worker.py       校验 worker 进程
-  web.py          Flask 页面、上传、下载（waitress 承载 WSGI）
-  templates/      单页界面
+  promotion.py    晋级：复制、副本核对、原子发布、启动崩溃恢复清扫
+  web.py          Flask 页面、上传、按 ID 下载、晋级、/releases/stable
+  templates/      单页界面（stable 面板、晋级表单、发布历史）
 tests/
-  e2e_test.py        14 项端到端场景（见下）
-  orphan_reap_test.py Redis 数据丢失后的孤儿回收专项
+  e2e_test.py          14 项端到端场景（见下）
+  orphan_reap_test.py  Redis 数据丢失后的孤儿回收专项
+  promotion_test.py    20 项晋级发布场景（单元 + 全栈，见下）
 ```
 
 ## docker compose 启动
@@ -73,6 +111,9 @@ docker compose up --build
 | `DISPATCH_INTERVAL_SECONDS` | `2` | reconciler 轮询间隔 |
 | `SIMULATE_READ_FAILURE` | 未设置 | 设为 `1` 时 worker 模拟文件读取失败（测试用） |
 | `PRE_FINALIZE_DELAY_MS` | `0` | 结论写入前延时（测试 kill 窗口用） |
+| `RELEASE_DIR` | `<DATA_DIR>/releases` | 独立发布目录（晋级副本，按 SHA-256 命名） |
+| `PROMOTE_COPY_DELAY_MS` | `0` | 晋级复制每块之间的延时（并发竞态测试用） |
+| `PROMOTE_CRASH_STAGE` | 未设置 | `copy`/`commit`：在对应阶段崩溃（恢复测试用） |
 
 ## 本地（无 Docker）验证
 
@@ -82,8 +123,10 @@ docker compose up --build
 ```bash
 python3 -m venv --without-pip .venv        # 本机若缺 pip 先 bootstrap
 .venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install requests   # 测试脚本需要 requests
 .venv/bin/python tests/e2e_test.py
 .venv/bin/python tests/orphan_reap_test.py
+.venv/bin/python tests/promotion_test.py
 ```
 
 `tests/e2e_test.py` 的 14 项检查：
@@ -97,6 +140,23 @@ python3 -m venv --without-pip .venv        # 本机若缺 pip 先 bootstrap
 - T7 手工重投同一消息，已确认行零变化（updated_at 不变、无重复行）
 - T8 web/worker/redis 全部重启后状态与下载资格保持
 - T9 稳态下消费组 PEL 为空（无悬挂消息）
+
+`tests/promotion_test.py` 的 20 项检查（U1–U6 为进程内状态机单测，
+P1–P9 为全栈端到端）：
+
+- U1/U2 晋级登记与 stable 指针移动；同版并发落败者被拒、胜出者保持
+- U3/U4/U5 原件缺失 / 写盘失败 / 复制中原件变化：全部中止且 stable 不变、
+  无临时碎片
+- U6 启动清扫只保留已登记的发布文件
+- P1/P1b 晋级后 `/releases/stable` 返回字节、摘要、版号；按 ID 下载仍可用
+- P2/P3 非 passed 制品与缺失原件的晋级被拒
+- P4 同版并发晋级恰好一份生效，stable 字节与摘要正确
+- P5 版号复用永久拒绝；新版号原子切换；旧发布副本保持不可变
+- P6 切换前已开始的下载完整返回旧版字节与摘要，新请求取新版
+- P7 复制中崩溃（临时碎片）与登记前崩溃（未登记文件）：重启清扫后只提供
+  最后确认的稳定版
+- P8 全量重启后 stable 保持；新上传仍走队列通过并可按 ID 下载
+- P9 页面展示 stable 面板、发布历史与晋级表单
 
 ## 已知限制 / 遗留项
 
